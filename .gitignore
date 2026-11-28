@@ -1,0 +1,30 @@
+# ── 你的真实数据：绝对不要提交 ──────────────────────────────
+# 用前导 / 锚定到仓库根目录，这样 examples/ 下的样本不受影响。
+#
+# reports/ 和 models/ 里会有成交流水（证券代码、数量、价格、成交时刻）
+/reports/
+/models/
+
+# 对账基准里是你的账户数字
+/config/expected.json
+/statement_expected.json
+
+# 对账单 PDF 原件、券商导出的流水
+*.pdf
+*.xlsx
+*.xls
+*.csv
+
+# ── Python ────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*.egg-info/
+/.venv/
+/venv/
+.pytest_cache/
+
+# ── 编辑器 / 系统 ──────────────────────────────────────────
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

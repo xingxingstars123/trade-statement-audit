@@ -1,0 +1,28 @@
+[
+ {
+  "ts_code": "600000.SH",
+  "trade_date": "20260108",
+  "open": 11.0,
+  "high": 11.3,
+  "low": 10.8,
+  "close": 10.9,
+  "pre_close": 11.0,
+  "change": -0.1,
+  "pct_chg": -0.9091,
+  "vol": 1500000.0,
+  "amount": 16600000.0
+ },
+ {
+  "ts_code": "000001.SZ",
+  "trade_date": "20260108",
+  "open": 5.5,
+  "high": 5.6,
+  "low": 5.4,
+  "close": 5.55,
+  "pre_close": 5.35,
+  "change": 0.2,
+  "pct_chg": 3.7383,
+  "vol": 2400000.0,
+  "amount": 13300000.0
+ }
+]
