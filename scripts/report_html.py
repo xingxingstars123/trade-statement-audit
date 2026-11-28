@@ -67,6 +67,56 @@ def load(root: Path, name: str):
         return None
 
 
+# ── 脱敏：给真实数据公开之前用 ────────────────────────────────
+#    ⚠ 说清楚这个遮名的强度：「首字 + XX + 末字」只是让人一眼读不出全名，
+#      对熟悉市场的人来说基本等于没遮——首末两字往往就够定位了。
+#      它主要防的是平台关键词命中，不是防熟人。
+#      真正必须遮掉、也真的有效的，是账户号、姓名、券商和**证券代码**——
+#      代码是公开映射，留着代码等于没遮名字。
+def mask_name(nm: str) -> str:
+    nm = str(nm or "")
+    if len(nm) >= 4:
+        return nm[0] + "XX" + nm[-1]
+    if len(nm) == 3:
+        return nm[0] + "XX"
+    if len(nm) == 2:
+        return nm[0] + "X"
+    return nm or "—"
+
+
+def mask_code(c: str) -> str:
+    c = str(c or "")
+    # 保留前两位（区分沪/深、主板/创业板），后四位打掉
+    return (c[:2] + "****") if len(c) >= 4 else "******"
+
+
+def shift_date(d: str, days: int) -> str:
+    if not days or not d:
+        return d
+    try:
+        t = dt.datetime.strptime(str(d), "%Y%m%d") + dt.timedelta(days=days)
+        return t.strftime("%Y%m%d")
+    except ValueError:
+        return d
+
+
+class View:
+    """把「脱敏/平移」集中在一处，避免散落到各个渲染分支里漏掉。"""
+
+    def __init__(self, anon: bool, shift_days: int = 0):
+        self.anon = anon
+        self.shift = shift_days
+
+    def name(self, nm: str) -> str:
+        return mask_name(nm) if self.anon else str(nm or "—")
+
+    def code(self, c: str) -> str:
+        return mask_code(c) if self.anon else str(c or "—")
+
+    def date(self, d: str) -> str:
+        return shift_date(d, self.shift) if self.shift else str(d or "")
+
+
 def kpi(label, value, note="", color=None):
     c = f' style="color:{color}"' if color else ""
     return (f'<div class="kpi"><div class="lab">{esc(label)}</div>'
@@ -80,7 +130,8 @@ def bar(share: float, color: str, width: str = "100%") -> str:
             f'<i style="width:{w:.1f}%;background:{color}"></i></div>')
 
 
-def build(root: Path, kind: str, title: str) -> str:
+def build(root: Path, kind: str, title: str, view: "View | None" = None) -> str:
+    view = view or View(False)
     V = load(root, "audit_verify.json")
     R = load(root, "audit_reconcile.json")
     B = load(root, "audit_behavior.json")
@@ -101,10 +152,15 @@ def build(root: Path, kind: str, title: str) -> str:
             '仅用于演示工具的输出结构。它不是任何人的实盘记录，'
             '也不能用来评价任何策略的收益能力。</span></div>')
     else:
+        extra = ""
+        if view.anon:
+            extra = ("　证券名称已按「首字+XX+末字」遮名，证券代码已打掉后四位。"
+                     "注意：这种遮名只防平台关键词命中，<b>不防熟人辨认</b>。")
+        if view.shift:
+            extra += f"　<b>所有日期已整体平移 {view.shift} 天</b>，仅用于公开讨论。"
         banner = (
-            '<div class="banner real"><b>真实账户数据 · 请勿外传</b>'
-            '<span>本页来自真实对账单，含成交明细。公开发布前请先脱敏'
-            '（账户号、姓名、券商、个股与金额）。</span></div>')
+            '<div class="banner real"><b>真实账户数据 · 已脱敏</b>'
+            f'<span>本页来自一份真实对账单，{extra}</span></div>')
 
     W(f"""<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -176,7 +232,7 @@ border-top:1px solid var(--line);padding-top:18px}}
     period = ""
     if R and R.get("cash_curve"):
         cc = R["cash_curve"]
-        period = f"{cc[0]['d']} ~ {cc[-1]['d']}"
+        period = f"{view.date(cc[0]['d'])} ~ {view.date(cc[-1]['d'])}"
     W(f'<header><h1>{esc(title)}</h1><div class="sub">'
       f'数据区间 {esc(period or "—")}'
       + (f'　·　成交 {B["n_trades"]} 笔、{B["n_stocks"]} 个持仓周期'
@@ -334,10 +390,54 @@ border-top:1px solid var(--line);padding-top:18px}}
           '不是样本外验证</b>——用途是找出现在明显无效的动作，'
           '不是产出一个可以加仓的策略。</div></div>')
 
+    # ── 主要盈亏标的（按标的汇总，不是按周期） ──
+    if B and B.get("per_stock"):
+        agg: dict = {}
+        for r in B["per_stock"]:
+            if r.get("realized") is None:
+                continue
+            a = agg.setdefault(r["code"], dict(name=r["name"], code=r["code"],
+                                               n=0, pnl=0.0, holds=[]))
+            a["n"] += 1
+            a["pnl"] += r["realized"]
+            if r.get("hold") is not None:
+                a["holds"].append(r["hold"])
+        rows = sorted(agg.values(), key=lambda x: x["pnl"])
+        if rows:
+            losers = rows[:6]
+            winners = [r for r in reversed(rows) if r["pnl"] > 0][:4]
+            tl = sum(abs(r["pnl"]) for r in rows if r["pnl"] < 0) or 1
+
+            def tr(r):
+                sh = abs(r["pnl"]) / tl * 100 if r["pnl"] < 0 else 0
+                return (f'<tr><td>{esc(view.name(r["name"]))} '
+                        f'<span style="color:{MUTED};font-size:12px">{esc(view.code(r["code"]))}</span></td>'
+                        f'<td>{r["n"]}</td>'
+                        f'<td{tone(r["pnl"])}><b>{money(r["pnl"], sign=True)}</b></td>'
+                        f'<td style="text-align:right;color:{MUTED};font-size:12px">'
+                        f'{"占亏损 " + format(sh, ".0f") + "%" if r["pnl"] < 0 else ""}</td></tr>')
+
+            top3 = sum(r["pnl"] for r in losers[:3])
+            W(f'<h2>七、主要盈亏标的 <small>按标的汇总；一个标的可能有多个持仓周期</small></h2>'
+              f'<div class="card"><h3 style="font-size:13px;color:{MUTED};margin:0 0 8px">'
+              f'亏损最大的 {len(losers)} 只</h3>'
+              f'<table><thead><tr><th>标的</th><th>周期数</th><th>已实现盈亏</th>'
+              f'<th>占亏损</th></tr></thead><tbody>{"".join(tr(r) for r in losers)}</tbody></table>')
+            if winners:
+                W(f'<h3 style="font-size:13px;color:{MUTED};margin:18px 0 8px">'
+                  f'盈利最大的 {len(winners)} 只</h3>'
+                  f'<table><thead><tr><th>标的</th><th>周期数</th><th>已实现盈亏</th>'
+                  f'<th></th></tr></thead><tbody>{"".join(tr(r) for r in winners)}</tbody></table>')
+            W(f'<div class="warn">亏损最大的 3 只合计 {money(top3, sign=True)}，'
+              f'占全部亏损的 {abs(top3) / tl * 100:.0f}%。'
+              f'<b>注意这是按标的汇总的「相对口径」</b>——同一只票的早期盈利会被后期亏损摊平，'
+              f'所以它能说明「钱集中在哪里」，不能说明「这一笔做得怎么样」。'
+              f'后者要看按持仓周期切分的归因。</div></div>')
+
     # ── 反事实 ──
     if E:
         base = E["baseline"]
-        W('<h2>七、止盈止损反事实</h2><div class="card">'
+        W('<h2>八、止盈止损反事实</h2><div class="card">'
           '<table><thead><tr><th>规则</th><th>总盈亏</th><th>较实际</th>'
           '<th>胜率</th><th>均持有</th></tr></thead><tbody>')
         for k, v in E["rules"].items():
@@ -372,6 +472,10 @@ def main() -> int:
     ap.add_argument("--kind", choices=["demo", "real"], default=None,
                     help="数据来源声明。默认按路径含 examples/ 自动判断")
     ap.add_argument("--title", default="交割单审计报告")
+    ap.add_argument("--anonymize", action="store_true",
+                    help="脱敏：证券名称按「首字+XX+末字」遮名、代码打掉后四位")
+    ap.add_argument("--shift-days", type=int, default=0,
+                    help="把显示的日期整体平移 N 天（会在页面上声明）")
     a = ap.parse_args()
     root = Path(a.root).resolve()
     kind = a.kind or ("demo" if "examples" in root.parts else "real")
@@ -379,11 +483,14 @@ def main() -> int:
     if not (root / "reports").exists():
         print(f"✗ {root}/reports 不存在，先跑 stmt_audit.py all --root {root}")
         return 2
-    html = build(root, kind, a.title)
+    view = View(a.anonymize, a.shift_days)
+    html = build(root, kind, a.title, view)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(html, encoding="utf-8")
     print(f"写出 {out}（{len(html):,} 字节，自包含单文件）")
-    print(f"数据来源声明：{'示例数据（非真实业绩）' if kind == 'demo' else '真实账户数据'}")
+    print(f"数据来源声明：{'示例数据（非真实业绩）' if kind == 'demo' else '真实账户数据'}"
+          + ("　·　已脱敏" if view.anon else "")
+          + (f"　·　日期平移 {view.shift} 天" if view.shift else ""))
     for bad in ("http://", "https://cdn", "src=\"http", "<script"):
         if bad in html:
             print(f"  ⚠ 报告里出现外部引用：{bad}（应为自包含）")
