@@ -69,10 +69,24 @@ python scripts/stmt_audit.py all --root .
 
 | 数据 | 位置 | 必需性 |
 |---|---|---|
-| 对账单行文本 | `<root>/reports/stmt_rows.txt` | **必需**，由 `pdf_to_rows.py` 生成 |
+| 对账单行文本 | `<root>/reports/stmt_rows.txt` | **必需**，由 `pdf_to_rows.py` 或 `xlsx_to_rows.py` 生成 |
 | 日K | `<root>/models/cache/tushare/daily/bulk_daily_YYYYMMDD.json` | **必需**（归因/持有期/反事实/模式画像都要） |
 | 股票基础信息 | `<root>/models/cache/tushare/stock_basic/stock_basic_all.json` | 可选（用于把名称补成代码） |
 | 分时 | `<root>/models/cache/tushare/stk_mins/stk_mins_{code}.{EX}_{n}min_{起}_{止}.json` | 可选（只影响模式画像的分时小节） |
+
+### 两种入口：PDF 或 Excel
+
+```bash
+# 券商给的是 PDF（需要按坐标重建表格）
+python scripts/pdf_to_rows.py  --pdf 对账单.pdf --root .
+
+# 券商导出的是 xlsx 流水（列名明确，只需列映射）
+python scripts/xlsx_to_rows.py --xlsx 流水.xlsx  --root .
+```
+
+`xlsx_to_rows.py` 会额外跑三条**独立**完整性校验（余额链、发生金额与成交金额±费用、
+股份余额与逐笔推算），并打印**科目分布**——因为 xlsx 路径的风险不在解析，
+而在「有没有整类科目被静默跳过」。
 
 日K 与分时的字段格式见 **[docs/data-format.md](docs/data-format.md)**。
 数据来源不限 tushare，只要按那个 schema 放文件就行。
@@ -86,13 +100,14 @@ python scripts/stmt_audit.py verify      # 1. 对账断言，必须第一步
 python scripts/stmt_audit.py parse       # 2. 落盘 reports/trades_audit.json
 python scripts/stmt_audit.py assets      # 3. 资产信息表 + 表内校验
 python scripts/stmt_audit.py reconcile   # 4. 净投入双口径 + 权益曲线 + 资金链闸门
-python scripts/stmt_audit.py behavior    # 5. 交易行为
-python scripts/stmt_audit.py attribution # 6. 亏损归因
-python scripts/stmt_audit.py exitrules   # 7. 止盈止损反事实
-python scripts/stmt_audit.py profile     # 8. 交易模式画像（日K + 分时）
+python scripts/stmt_audit.py equity      # 5. 逐日权益重建 + 平均权益分母 + 时间加权收益
+python scripts/stmt_audit.py behavior    # 6. 交易行为
+python scripts/stmt_audit.py attribution # 7. 亏损归因
+python scripts/stmt_audit.py exitrules   # 8. 止盈止损反事实
+python scripts/stmt_audit.py profile     # 9. 交易模式画像（日K + 分时）
 python scripts/stmt_audit.py all         # 全跑
 
-python scripts/report_html.py --root .   # 9. 渲染成一页自包含 HTML 报告
+python scripts/report_html.py --root .   # 10. 渲染成一页自包含 HTML 报告
 ```
 
 产出都在 `<root>/reports/audit_*.json`，HTML 报告默认写到 `<root>/reports/report.html`。
@@ -147,13 +162,31 @@ python scripts/report_html.py --root . --kind real --anonymize
 
 **③ 换手率的分母也要报** —— 换个分母能差出十几倍。
 
-**④ 资金链有断点就不能重建权益曲线**
+**④ 资金链断点决定哪些数能用**
 
-脚本会数「发生额合计」与「后资金额净变化」的差和不连续处个数。有断点时：
+`equity` 阶段会数「发生额合计」与「后资金额净变化」的差，以及不连续处个数。
+判据是**断点个数**，不是净差：
 
-- 权益曲线只能用「后资金额」列本身
-- **不能**用发生额重算，也不能用发生额解释账户盈亏
-- 现金曲线不能算「回撤」——现金归零是满仓，不是亏光
+| 情况 | 含义 |
+|---|---|
+| 断点 = 0 | 链完全自洽，可以用现金列逐日重建权益 |
+| 断点 > 0，净差 ≠ 0 | 确定有金额丢失 |
+| 断点 > 0，净差 ≈ 0 | 缺的行是**成对**缺失（例如逆回购的借出与收回各缺一笔，正好抵消）——**净差为 0 不能证明数据完整** |
+
+有断点时：绝对盈亏仍可信（它是「资产总值 − 净投入」的恒等式），
+但**逐日曲线、最大回撤、时间加权收益都不可信**。
+
+**⑤「收益率」的分母要挑对**
+
+```
+收益率 = 盈亏 ÷ 净投入        ← 资金一次性投入、期间不进出时才可用
+收益率 = 盈亏 ÷ 平均权益      ← 资金分批投入时的粗略口径
+时间加权收益率（TWR）         ← 资金反复进出时的标准口径
+```
+
+如果一个账户期间转入 100 万、转出 90 万，净投入只剩 10 万（只有平均权益的一成），
+再用「盈亏 ÷ 净投入」会得出三位数甚至四位数的收益率——**分母是资金进出的残差，不是本金**。
+`equity` 阶段会把三个口径一起算出来，并在净投入明显偏小时给出警告。
 
 ---
 

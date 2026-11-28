@@ -13,6 +13,7 @@
   python scripts/stmt_audit.py parse        # stmt_rows.txt → trades_audit.json
   python scripts/stmt_audit.py assets       # 资产信息表，校验表内是否平
   python scripts/stmt_audit.py reconcile    # 净投入双口径 + 权益曲线 + 资金链闸门
+  python scripts/stmt_audit.py equity       # 逐日权益重建 + 平均权益分母 + 最大回撤
   python scripts/stmt_audit.py behavior     # 拿不住 / 追涨杀跌 / 赚小亏大
   python scripts/stmt_audit.py attribution  # MFE/MAE 归因 A/B/C
   python scripts/stmt_audit.py exitrules    # 止盈止损反事实
@@ -121,6 +122,12 @@ RE_CODE = re.compile(r"^\d{6}$")
 MARKETS = ("深圳", "上海", "北京", "资金")
 
 SIDES = ("证券买入", "证券卖出")
+
+# 外部资金进出的科目名各家券商不同：「银行转存/银行转取」和
+# 「银行转证券/证券转银行」指的是同一件事。两种都要认，否则净投入会算成 0。
+DEPOSIT_FLAGS = ("银行转存", "银行转证券", "银证转入", "银行转入")
+WITHDRAW_FLAGS = ("银行转取", "证券转银行", "银证转出", "银行转出")
+PRE_FREEZE_FLAGS = ("转账取预冻结",)
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -521,9 +528,13 @@ def cmd_reconcile(root: Path) -> int:
         flags[fl][0] += 1
         flags[fl][1] += amt
 
-    dep = flags.get("银行转存", [0, 0.0])[1]
-    wd = flags.get("银行转取", [0, 0.0])[1]
-    pre_freeze = flags.get("转账取预冻结", [0, 0.0])[1]
+    # 外部资金进出的科目名各家券商不同，别名表在模块顶部
+    def sum_flags(names) -> float:
+        return round(sum(flags.get(n, [0, 0.0])[1] for n in names), 2)
+
+    dep = sum_flags(DEPOSIT_FLAGS)
+    wd = sum_flags(WITHDRAW_FLAGS)
+    pre_freeze = sum_flags(PRE_FREEZE_FLAGS)
 
     out("=" * 78)
     out("净投入：两个口径（都对账过，但含义不同）")
@@ -600,19 +611,31 @@ def cmd_reconcile(root: Path) -> int:
     out(f"  发生额合计 {total_amt:>16,.2f}")
     out(f"  后资金额净变化 {net_change:>16,.2f}"
         f"（{opening:,.2f} → {chain[-1][3]:,.2f}）")
-    out(f"  差 {total_amt - net_change:+,.2f}")
+    gap = total_amt - net_change
+    out(f"  差 {gap:+,.2f}")
     out(f"  不连续处 {cc['breaks']} 个")
     out("")
+    # 闸门判据：**断点个数**才是「行有没有缺」，净差只是「净额有没有丢」。
+    #   breaks == 0            → 链完全自洽，行齐、序齐
+    #   breaks > 0, |gap| > 0  → 确定缺行，且净额也丢了
+    #   breaks > 0, |gap| ≈ 0  → 缺行但借贷成对抵消（例如逆回购的借出与收回
+    #                            各缺一笔）。**净差为 0 不能证明数据完整**，
+    #                            这一条是踩过的坑：曾据此误判「链条完整」。
     if cc["breaks"] > 0:
-        out("  ✗ 资金链存在断点：发生额与余额变化对不上。")
-        out("  → 原因通常是 PDF 抽取丢行，或「转账取预冻结/冻结取消」这类")
-        out("    不改变余额的科目被当成普通流水。")
-        out("  → 后果：不能靠发生额重建权益曲线，也不能用「已实现盈亏」")
-        out("    去解释账户总盈亏。")
-        out("  → 做法：绝对收益只用「资产总值 − 净投入」；")
-        out("    已实现盈亏只当相对口径，用于排序和归因，不对外当收益报。")
+        out(f"  ✗ 资金链有 {cc['breaks']} 处不连续（净差 {gap:+,.2f}）。")
+        if abs(gap) > 0.05:
+            out("  → 净差不为 0，确定有金额丢失。")
+        else:
+            out("  → 净差为 0 但仍有断点：说明缺的行是**成对**缺失的")
+            out("    （常见于逆回购的「借出」与「收回」各缺一笔，正好抵消）。")
+            out("    ⚠ 净差为 0 不能证明数据完整——判据是断点个数，不是净差。")
+        out("  → 后果：现金列不能用来逐日重建权益，「最大回撤」不可信；")
+        out("    「已实现盈亏」只能当相对口径，不能对外当收益报。")
+        out("  → 做法：绝对收益用「资产总值 − 净投入」；")
+        out("    要逐日权益曲线，得先拿到完整的流水。")
     else:
-        out("  ✓ 资金链闭合，可以用发生额重建权益曲线。")
+        out(f"  ✓ 资金链完全自洽（无断点，净差 {gap:+,.2f}）。")
+        out("    可以用现金列逐日重建权益曲线。")
 
     dst = root / "reports" / "audit_reconcile.json"
     dst.write_text(json.dumps(dict(
@@ -806,6 +829,239 @@ def _episodes(root: Path, trades: list[dict]) -> list[dict]:
                 cyc=cyc,                       # 该周期的原始成交（profile 用）
             ))
     return eps
+
+
+# ══════════════════════════════════════════════════════════════════
+# 3b. equity —— 用逐笔成交 + 日K 重建逐日权益曲线
+#
+#     为什么必须做这一步：
+#       「收益率 = 盈亏 ÷ 净投入」里的净投入是**期间净额**。如果资金反复进出
+#       （比如转入 100 万、转出 90 万，净额只剩 10 万），这个分母就不再是
+#       「投入的资本」，算出来的收益率会是荒谬的巨大数字。
+#       这时正确的分母是**平均占用权益**，而它需要逐日权益曲线。
+#
+#     怎么重建：
+#       现金用资金流水的「后资金额」列本身（权威，不用发生额累加）；
+#       持仓用逐笔成交回放；市值用日K收盘价；权益 = 现金 + 持仓市值。
+#
+#     已知近似：T+1 交收、盘中买卖时点、分红送转、可转债，都会带来小偏差。
+# ══════════════════════════════════════════════════════════════════
+def _cash_ledger(root: Path) -> list[dict]:
+    """全部资金流水（含非交易科目），带后资金额。权威现金序列。"""
+    rows = load_rows(root)
+    led = []
+    for cells in rows:
+        if len(cells) < 9 or len(cells) < 6 or cells[5] != "人民币":
+            continue
+        try:
+            amt = float(cells[7])
+            bal = float(cells[8])
+        except (ValueError, IndexError):
+            continue
+        led.append(dict(date=cells[0].replace("-", ""), flag=cells[6],
+                        amt=amt, bal=bal))
+    led.sort(key=lambda x: x["date"])
+    return led
+
+
+# 会改变持股数量、但不属于「证券买入/卖出」的科目（分红送股、配售等）
+_SHARE_ADJ = ("红股入账", "新股入账", "配售缴款", "送股入账", "转增股本")
+
+# 国债逆回购：把现金借出去，当天现金会掉一大截，但那是**应收款**不是亏损。
+# 不把它记成资产，权益曲线会在每个回购日塌掉一次，
+# 「最大回撤」会算出 −99% 这种荒唐值。
+REPO_LEND_FLAGS = ("融券回购", "通用回购", "逆回购", "国债逆回购")
+REPO_RETURN_FLAGS = ("融券购回", "通用回购逆回", "逆回购到期", "国债逆回购到期")
+
+
+def cmd_equity(root: Path) -> int:
+    trades = _load_trades(root)
+    if not trades:
+        out("✗ 没有成交数据")
+        return 1
+    days = _trading_days(root)
+    led = _cash_ledger(root)
+    if not led:
+        out("✗ 读不到资金流水（需要「后资金额」列）")
+        return 1
+
+    first = min(t["date_compact"] for t in trades)
+    last = max(max(t["date_compact"] for t in trades),
+               max(x["date"] for x in led))
+    win = [d for d in days if first <= d <= last]
+    if not win:
+        out("✗ 日K 覆盖不到成交区间，无法重建权益曲线")
+        return 1
+
+    bar = _bars(root, {t["code"] for t in trades})
+
+    # 按日归集事件
+    cash_by_day: dict[str, float] = {}
+    for x in led:
+        cash_by_day[x["date"]] = x["bal"]          # 同一天取最后一条
+    open_cash = None
+    for x in led:
+        open_cash = x["bal"] - x["amt"]
+        break
+    trade_by_day: dict[str, list] = defaultdict(list)
+    for t in trades:
+        trade_by_day[t["date_compact"]].append(t)
+    adj_by_day: dict[str, list] = defaultdict(list)
+    for cells in load_rows(root):
+        if len(cells) >= 8 and cells[6] in _SHARE_ADJ:
+            c = cells[4] if len(cells) > 4 else ""
+            if RE_CODE.match(c):
+                try:
+                    q = float(cells[7])
+                except (ValueError, IndexError):
+                    continue
+                if abs(q) > 0:
+                    adj_by_day[cells[0].replace("-", "")].append((c, q))
+
+    pos: dict[str, float] = defaultdict(float)
+    last_px: dict[str, float] = {}
+    cash = open_cash if open_cash is not None else 0.0
+    curve = []
+    missing_px = 0
+    repo_stack: list[float] = []          # 未到期的逆回购（应收款）
+    led_by_day: dict[str, list] = defaultdict(list)
+    for x in led:
+        led_by_day[x["date"]].append(x)
+
+    for d in win:
+        for x in led_by_day.get(d, []):
+            if x["flag"] in REPO_LEND_FLAGS:
+                repo_stack.append(abs(x["amt"]))
+            elif x["flag"] in REPO_RETURN_FLAGS and repo_stack:
+                repo_stack.pop()
+        if d in cash_by_day:
+            cash = cash_by_day[d]
+        for c, q in adj_by_day.get(d, []):
+            pos[c] += q
+        for t in trade_by_day.get(d, []):
+            q = abs(t["qty"])
+            pos[t["code"]] += q if t["side"] == "买入" else -q
+        for c in list(pos):
+            b = bar.get(c, {}).get(d)
+            if b and b[4] > 0:
+                last_px[c] = b[4]
+        mv = 0.0
+        for c, q in pos.items():
+            if q <= 0:
+                continue
+            px = last_px.get(c)
+            if px is None:
+                missing_px += 1
+                continue
+            mv += px * q
+        repo = sum(repo_stack)
+        curve.append(dict(d=d, cash=round(cash, 2), mv=round(mv, 2),
+                          repo=round(repo, 2),
+                          equity=round(cash + mv + repo, 2)))
+
+    if not curve:
+        out("✗ 权益曲线为空")
+        return 1
+    eqs = [e["equity"] for e in curve]
+
+    # ── 时间加权收益（TWR）：把外部资金进出剔出去，才是「操作赚了多少」 ──
+    #    不做这一步，一笔 68.8 万的转出会被当成 68.8 万的亏损，
+    #    「最大回撤」会算出 −99% 这种荒唐值。
+    #    口径：当日外部净流入 F 视为发生在当日**期初**，
+    #          当日收益 r = E_d / (E_{d-1} + F_d) − 1
+    flow_by_day: dict[str, float] = defaultdict(float)
+    for x in led:
+        if x["flag"] in DEPOSIT_FLAGS or x["flag"] in WITHDRAW_FLAGS:
+            flow_by_day[x["date"]] += x["amt"]
+    idx = 1.0
+    idx_curve = []
+    prev_eq = 0.0
+    for e in curve:
+        f = flow_by_day.get(e["d"], 0.0)
+        base = prev_eq + f
+        r = (e["equity"] / base - 1) if base > 0 else 0.0
+        idx *= (1 + r)
+        idx_curve.append(idx)
+        prev_eq = e["equity"]
+    twr = (idx - 1) * 100
+    run_peak_i = idx_curve[0]
+    mdd_i, mdd_i_day = 0.0, None
+    for e, iv in zip(curve, idx_curve):
+        run_peak_i = max(run_peak_i, iv)
+        dd = (iv / run_peak_i - 1) * 100 if run_peak_i > 0 else 0.0
+        if dd < mdd_i:
+            mdd_i, mdd_i_day = dd, e["d"]
+
+    avg = statistics.mean(eqs)
+    fin = eqs[-1]
+
+    info = parse_assets(load_rows(root))
+    # 现金列是否可信：链上有断点就说明丢了行，逐日权益必然出现假塌陷
+    cc = _cash_chain(load_rows(root))
+    gaps = cc["breaks"]
+    net_a = None
+    rec_p = root / "reports" / "audit_reconcile.json"
+    if rec_p.exists():
+        try:
+            net_a = json.loads(rec_p.read_text(encoding="utf-8")).get("net_invest_flow")
+        except (json.JSONDecodeError, OSError):
+            net_a = None
+
+    out("=" * 78)
+    out("逐日权益重建：给「收益率」找一个站得住的分母")
+    out("=" * 78)
+    if gaps:
+        out(f"  ✗ 资金链有 {gaps} 处断点 → 现金列不完整，**下面这条曲线不可信**。")
+        out("    缺行会让权益在缺行当天假塌陷、次日假暴涨，")
+        out("    由此算出的「最大回撤」和「时间加权收益」都会被严重扭曲。")
+        out("    仅列出曲线供定位缺口，不要对外引用这两个数。")
+        out("")
+    out(f"  区间 {curve[0]['d']} ~ {curve[-1]['d']}｜{len(curve)} 个交易日")
+    out(f"  期初权益 {eqs[0]:>14,.2f}")
+    out(f"  期末权益 {fin:>14,.2f}")
+    out(f"  平均权益 {avg:>14,.2f}")
+    out(f"  峰值权益 {max(eqs):>14,.2f}｜最低 {min(eqs):>14,.2f}")
+    out(f"  （依据日K重建，未计 T+1 交收/盘中时点/分红送转的细差；"
+        f"缺价 {missing_px} 次）")
+    out("")
+    tag = "（不可信）" if gaps else ""
+    out(f"  时间加权收益（已剔除外部资金进出）  {twr:>+10.2f}%{tag}")
+    out(f"  期间最大回撤（同样已剔除资金进出）  {mdd_i:>+10.2f}%"
+        + (f"　（{mdd_i_day}）" if mdd_i_day else "") + f" {tag}")
+    if net_a:
+        pnl = fin - net_a
+        out("")
+        out(f"  以「净投入」为分母：{pnl:+,.2f} ÷ {net_a:,.2f} = {pnl / net_a * 100:+,.2f}%")
+        out(f"  以「平均权益」为分母：{pnl:+,.2f} ÷ {avg:,.2f} = {pnl / avg * 100:+,.2f}%")
+        out(f"  时间加权（TWR）：{twr:+,.2f}%{tag}")
+        out("")
+        ratio = net_a / avg if avg else 0
+        if ratio < 0.35:
+            out(f"  ⚠ 净投入只有平均权益的 {ratio * 100:.0f}%——期间资金反复进出，")
+            out("    「盈亏 ÷ 净投入」得出的收益率会大到没有意义。")
+            out("    对外报数字请用绝对额。")
+    if gaps:
+        out("")
+        out("  ⚠ 结论：这份数据的**绝对盈亏**（期末资产总值 − 净投入）仍然可信，")
+        out("    因为它是恒等式；但**逐日曲线、回撤、时间加权收益都不可信**，")
+        out("    根因是流水缺行。要修就得先拿到完整流水。")
+
+    dst = root / "reports" / "audit_equity.json"
+    dst.write_text(json.dumps(dict(
+        start=curve[0]["d"], end=curve[-1]["d"], n_days=len(curve),
+        first_equity=round(eqs[0], 2), final_equity=round(fin, 2),
+        avg_equity=round(avg, 2), peak_equity=round(max(eqs), 2),
+        low_equity=round(min(eqs), 2),
+        twr_pct=round(twr, 2),
+        max_drawdown_pct=round(mdd_i, 2), max_drawdown_day=mdd_i_day,
+        net_invest=net_a,
+        ret_vs_net_invest_pct=round((fin - net_a) / net_a * 100, 2) if net_a else None,
+        ret_vs_avg_equity_pct=round((fin - net_a) / avg * 100, 2) if net_a and avg else None,
+        ext_flow_total=round(sum(flow_by_day.values()), 2),
+        curve=curve,
+    ), ensure_ascii=False, indent=1), encoding="utf-8")
+    out(f"\n写出 {dst}")
+    return 0
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -1690,7 +1946,7 @@ def cmd_profile(root: Path) -> int:
 def main() -> int:
     ap = argparse.ArgumentParser(description="交割单审计统一引擎")
     ap.add_argument("cmd", choices=["verify", "parse", "assets", "reconcile",
-                                    "behavior", "attribution", "exitrules",
+                                    "equity", "behavior", "attribution", "exitrules",
                                     "profile", "all"])
     ap.add_argument("--root", default=".", help="项目根目录（含 reports/ 与 models/）")
     ap.add_argument("--config", default=None,
@@ -1714,6 +1970,8 @@ def main() -> int:
         return cmd_assets(root)
     if args.cmd == "reconcile":
         return cmd_reconcile(root)
+    if args.cmd == "equity":
+        return cmd_equity(root)
     if args.cmd == "behavior":
         return cmd_behavior(root)
     if args.cmd == "attribution":
@@ -1732,6 +1990,8 @@ def main() -> int:
     cmd_assets(root)
     out("")
     cmd_reconcile(root)
+    out("")
+    cmd_equity(root)
     out("")
     cmd_behavior(root)
     out("")

@@ -138,6 +138,7 @@ def build(root: Path, kind: str, title: str, view: "View | None" = None) -> str:
     A = load(root, "audit_attribution.json")
     E = load(root, "audit_exitrules.json")
     P = load(root, "audit_profile.json")
+    Q = load(root, "audit_equity.json")
 
     demo = kind == "demo"
     parts: list[str] = []
@@ -297,6 +298,47 @@ border-top:1px solid var(--line);padding-top:18px}}
             W('<li><b>资金链闭合</b>：发生额与后资金额净变化一致，'
               '这份数据可以用发生额重建权益曲线。</li>')
         W('</ul></div>')
+
+    # ── 逐日权益 / 收益率的分母 ──
+    if Q:
+        brk = (R or {}).get("cash_chain_breaks", 0)
+        W('<h2>二、逐日权益重建与「收益率分母」</h2><div class="card">')
+        W('<table><thead><tr><th>指标</th><th>数值</th><th>说明</th></tr></thead><tbody>'
+          f'<tr><td>区间</td><td>{esc(Q["start"])} ~ {esc(Q["end"])}</td>'
+          f'<td style="text-align:left;color:{MUTED};font-size:12px">'
+          f'{Q["n_days"]} 个交易日，按逐笔成交 + 日K重建</td></tr>'
+          f'<tr><td>期初 / 期末权益</td>'
+          f'<td>{money(Q["first_equity"])} → <b>{money(Q["final_equity"])}</b></td>'
+          f'<td style="text-align:left;color:{MUTED};font-size:12px">期末与资产总值一致</td></tr>'
+          f'<tr><td>平均权益</td><td>{money(Q["avg_equity"])}</td>'
+          f'<td style="text-align:left;color:{MUTED};font-size:12px">'
+          f'资金反复进出时，它比「净投入」更适合当分母</td></tr>'
+          f'<tr><td>外部资金净流入</td><td>{money(Q.get("ext_flow_total"))}</td>'
+          f'<td style="text-align:left;color:{MUTED};font-size:12px">'
+          f'转入 − 转出，即所谓「净投入」</td></tr>'
+          '</tbody></table>')
+        W('<h3 style="font-size:13px;color:%s;margin:18px 0 8px">三个分母算出来的收益率</h3>' % MUTED)
+        W('<table><thead><tr><th>分母</th><th>收益率</th><th>什么时候能用</th></tr></thead><tbody>')
+        rows = [
+            ("净投入", Q.get("ret_vs_net_invest_pct"),
+             "资金一次性投入、期间不进出时可用"),
+            ("平均权益", Q.get("ret_vs_avg_equity_pct"),
+             "资金分批投入时的粗略口径"),
+            ("时间加权 TWR", Q.get("twr_pct"),
+             "资金反复进出时的标准口径"),
+        ]
+        for lab, val, why in rows:
+            bad = "（不可信）" if (lab.startswith("时间加权") and brk) else ""
+            W(f'<tr><td>{lab}</td><td{tone(val)}><b>{pct(val)}{bad}</b></td>'
+              f'<td style="text-align:left;color:{MUTED};font-size:12px">{why}</td></tr>')
+        W('</tbody></table>')
+        if brk:
+            W(f'<div class="warn"><b>⚠ 这份数据的逐日曲线不可信。</b>'
+              f'资金链有 {brk} 处断点——流水缺行会让权益在缺行当天假塌陷、次日假暴涨，'
+              f'「最大回撤」和「时间加权收益」都会被严重扭曲。'
+              f'<b>绝对盈亏仍然可信</b>（它是「资产总值 − 净投入」的恒等式），'
+              f'要用逐日曲线得先拿到完整流水。</div>')
+        W('</div>')
 
     # ── 亏损归因 ──
     if A:

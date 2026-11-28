@@ -48,11 +48,16 @@ python scripts/stmt_audit.py verify --root <项目根目录>
 <root>/models/cache/tushare/stk_mins/            stk_mins_{code}.{EX}_{n}min_{起}_{止}.json（分时，profile 用）
 ```
 
-`stmt_rows.txt` 由 `scripts/pdf_to_rows.py` 从 PDF 生成：
+`stmt_rows.txt` 由转换脚本从券商文件生成，**两种入口**：
 
 ```bash
-python scripts/pdf_to_rows.py --pdf 对账单.pdf --out reports/stmt_rows.txt
+python scripts/pdf_to_rows.py  --pdf 对账单.pdf --root .    # PDF：按坐标重建
+python scripts/xlsx_to_rows.py --xlsx 流水.xlsx --root .    # xlsx：按列名映射
 ```
+
+`xlsx_to_rows.py` 会额外跑三条独立完整性校验（余额链、发生金额 vs 成交金额±费用、
+股份余额 vs 逐笔推算），并打印科目分布——xlsx 路径的风险不在解析，
+而在「有没有整类科目被静默跳过」。
 
 字段格式与列序见 `docs/data-format.md`；解析陷阱见 `docs/parse-quirks.md`。
 
@@ -67,13 +72,14 @@ python scripts/stmt_audit.py verify      # 1. 对账，必须全过
 python scripts/stmt_audit.py parse       # 2. 落盘 trades_audit.json
 python scripts/stmt_audit.py assets      # 3. 读资产信息，校验内部是否平
 python scripts/stmt_audit.py reconcile   # 4. 净投入双口径 + 收益率 + 资金链闸门
-python scripts/stmt_audit.py behavior    # 5. 交易行为
-python scripts/stmt_audit.py attribution # 6. 亏损归因
-python scripts/stmt_audit.py exitrules   # 7. 止盈止损反事实
-python scripts/stmt_audit.py profile     # 8. 交易模式画像（日K + 分时）
+python scripts/stmt_audit.py equity      # 5. 逐日权益重建 + 平均权益分母 + 时间加权收益
+python scripts/stmt_audit.py behavior    # 6. 交易行为
+python scripts/stmt_audit.py attribution # 7. 亏损归因
+python scripts/stmt_audit.py exitrules   # 8. 止盈止损反事实
+python scripts/stmt_audit.py profile     # 9. 交易模式画像（日K + 分时）
 python scripts/stmt_audit.py all         # 全跑（verify 不过会中止）
 
-python scripts/report_html.py --root .   # 9. 渲染成一页自包含 HTML 报告
+python scripts/report_html.py --root .   # 10. 渲染成一页自包含 HTML 报告
 ```
 
 各步产出写在 `reports/audit_*.json`。加 `--config PATH` 可指定对账基准文件。
@@ -133,15 +139,33 @@ python scripts/report_html.py --root . --kind real --anonymize
 
 分母取净投入 A / 净投入 B / 平均权益，结果能差十几倍。**报换手必须同时报分母。**
 
-### ④ 资金链有断点就不能重建权益曲线
+### ④ 资金链断点决定哪些数能用
 
-脚本会数「发生额合计」与「后资金额净变化」的差，以及不连续处个数。
+**判据是断点个数，不是净差。** 成对缺行（例如逆回购的借出与收回各缺一笔）
+会让净差为 0，但数据其实是缺的——**净差为 0 不能证明数据完整**。
 
-**有断点时：**
+| 情况 | 含义 |
+|---|---|
+| 断点 = 0 | 链自洽，可以逐日重建权益 |
+| 断点 > 0，净差 ≠ 0 | 确定有金额丢失 |
+| 断点 > 0，净差 ≈ 0 | 缺的行成对抵消，或同秒排序差异——**按断点报警** |
 
-- 权益曲线只能用「后资金额」列本身（它的末值应与资产信息页吻合）
-- **不能**用发生额重算，也不能用发生额去解释账户盈亏
-- 现金曲线不能算「回撤」——现金归零是满仓，不是亏光
+有断点时：绝对盈亏仍可信（恒等式），但**逐日曲线、最大回撤、时间加权收益都不可信**。
+
+### ⑤ 收益率的分母要挑对
+
+```
+盈亏 ÷ 净投入      → 资金一次性投入、期间不进出
+盈亏 ÷ 平均权益    → 资金分批投入的粗略口径
+时间加权 TWR       → 资金反复进出时的标准口径
+```
+
+期间转入 100 万、转出 90 万时，净投入只剩 10 万（只有平均权益的一成），
+再用它当分母会得出三位数甚至四位数的收益率——分母是进出的残差，不是本金。
+`equity` 阶段会三个都算并报警。
+
+⚠ 建权益曲线时**别忘了国债逆回购**：借出的现金是应收款，不是亏损。
+不记成资产，曲线会在每个回购日假塌陷。
 
 ## 亏损归因的三分类
 
