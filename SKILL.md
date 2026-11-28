@@ -72,9 +72,21 @@ python scripts/stmt_audit.py attribution # 6. 亏损归因
 python scripts/stmt_audit.py exitrules   # 7. 止盈止损反事实
 python scripts/stmt_audit.py profile     # 8. 交易模式画像（日K + 分时）
 python scripts/stmt_audit.py all         # 全跑（verify 不过会中止）
+
+python scripts/report_html.py --root .   # 9. 渲染成一页自包含 HTML 报告
 ```
 
 各步产出写在 `reports/audit_*.json`。加 `--config PATH` 可指定对账基准文件。
+
+**要给用户一份能直接看的成品**时，最后加一步 HTML：
+
+```bash
+python scripts/report_html.py --root . --out reports/report.html --kind real
+```
+
+单文件、零外部依赖，可直接发网页或截图。`--kind` 决定页面顶部横幅：
+`demo` = 「示例数据 · 非真实业绩」，`real` = 「含真实数据，请勿外传」。
+**给用户真实数据渲染时用 `real`**，别让报告被误当成可以外传的东西。
 
 ## 四个必须先讲清的口径
 

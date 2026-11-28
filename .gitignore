@@ -9,6 +9,11 @@
 /config/expected.json
 /statement_expected.json
 
+# 派生结果（可重跑生成）。样本目录下只保留 stmt_rows.txt 这个「输入」。
+# 注意要写 **/ 才能匹配到 examples/*/reports/ 这种嵌套路径。
+**/reports/audit_*.json
+**/reports/trades_audit.json
+
 # 对账单 PDF 原件、券商导出的流水
 *.pdf
 *.xlsx

@@ -6,7 +6,13 @@
 2. **亏在哪**（买点即错 / 赚过没走 / 大赚回吐）
 3. **这个人是哪种打法**（用日K和分时给交易模式画像）
 
-然后再回答「如果加个止盈/止损能救回多少」。
+然后再回答「如果加个止盈/止损能救回多少」，最后渲染成一页可以直接看的 HTML 报告。
+
+![报告预览](examples/demo/report_top.png)
+
+> 上面这张图来自 [`examples/demo/`](examples/demo/)——**全部是脚本生成的合成数据，
+> 不是任何人的实盘业绩**。用它演示是因为真实交割单涉及隐私。
+> 完整长图见 [examples/demo/report.png](examples/demo/report.png)。
 
 ---
 
@@ -85,9 +91,21 @@ python scripts/stmt_audit.py attribution # 6. 亏损归因
 python scripts/stmt_audit.py exitrules   # 7. 止盈止损反事实
 python scripts/stmt_audit.py profile     # 8. 交易模式画像（日K + 分时）
 python scripts/stmt_audit.py all         # 全跑
+
+python scripts/report_html.py --root .   # 9. 渲染成一页自包含 HTML 报告
 ```
 
-产出都在 `<root>/reports/audit_*.json`。
+产出都在 `<root>/reports/audit_*.json`，HTML 报告默认写到 `<root>/reports/report.html`。
+
+`report_html.py` 生成的是**单文件、零外部依赖**的页面（CSS 内联、不发任何网络请求），
+可以直接发网页，也可以用浏览器打开截图发帖：
+
+```bash
+python scripts/report_html.py --root . --out 报告.html --kind real
+```
+
+`--kind` 控制页面顶部的数据来源横幅：`demo` 打上「示例数据 · 非真实业绩」，
+`real` 提示「含真实数据，请勿外传」。不传则按路径自动判断。
 
 ---
 
@@ -199,9 +217,12 @@ python scripts/stmt_audit.py all         # 全跑
 │   ├── parse-quirks.md           # PDF 解析会踩的坑
 │   └── pitfalls.md               # 方法论踩坑记录
 ├── examples/
-│   └── synthetic/                # 合成样本：手工造的干净对账单，用来验证安装
+│   ├── synthetic/                # 最小样本：3 笔交易，验证安装是否正确
+│   └── demo/                     # 演示数据：合成的完整账户，带成品 HTML 报告
 └── scripts/
     ├── pdf_to_rows.py            # 对账单 PDF → 坐标重建的文本行
+    ├── make_demo_data.py         # 生成合成演示数据（固定种子，可复现）
+    ├── report_html.py            # audit_*.json → 自包含 HTML 报告
     └── stmt_audit.py             # 主引擎（8 个阶段）
 ```
 

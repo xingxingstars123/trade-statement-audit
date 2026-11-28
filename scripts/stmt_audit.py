@@ -320,6 +320,7 @@ def cmd_verify(root: Path) -> int:
         ("证券流水行数", diag["n_sec"], exp["n_sec"], 0.5),
     ]
     bad = 0
+    rows_out = []
     for lab, got, want, tol in checks:
         diff = got - want
         ok = abs(diff) <= tol
@@ -328,6 +329,8 @@ def cmd_verify(root: Path) -> int:
         want_s = f"{want:,d}" if isinstance(want, int) else f"{want:,.2f}"
         out(f"{lab:16s}{shown:>18s}{want_s:>18s}{diff:>+16,.2f}  "
             f"{'✓' if ok else '✗ 不符'}")
+        rows_out.append(dict(label=lab, got=got, want=want,
+                             diff=round(diff, 2), ok=ok))
 
     out("")
     if diag["unattributed"]:
@@ -353,9 +356,24 @@ def cmd_verify(root: Path) -> int:
     out("")
     if bad:
         out(f"✗ 有 {bad} 项不符 —— 先修解析，不要往下做分析。")
+        _write_verify(root, rows_out, diag, bad)
         return 1
     out("✓ 七项全部对上，解析可信，可以继续。")
+    _write_verify(root, rows_out, diag, bad)
     return 0
+
+
+def _write_verify(root: Path, checks: list, diag: dict, bad: int) -> None:
+    """把对账结果落盘，供 HTML 报告等处引用。"""
+    dst = root / "reports" / "audit_verify.json"
+    if not dst.parent.exists():
+        return
+    dst.write_text(json.dumps(dict(
+        passed=bad == 0, failed=bad, checks=checks,
+        n_sec=diag["n_sec"], n_sec_unattributed=diag["unattributed"],
+        unattributed_buy=diag["unattributed_buy"],
+        unattributed_sell=diag["unattributed_sell"],
+    ), ensure_ascii=False, indent=1), encoding="utf-8")
 
 
 

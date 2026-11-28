@@ -1,0 +1,12 @@
+{
+ "_说明": "由 scripts/make_demo_data.py 生成的合成数据，非真实业绩",
+ "source": {
+  "n_total": 144,
+  "n_buy": 89,
+  "n_sell": 55,
+  "buy_turnover": 2147909.95,
+  "sell_turnover": 1886646.91,
+  "fees": 2038.04,
+  "n_sec": 144
+ }
+}
